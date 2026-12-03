@@ -547,3 +547,81 @@ This is where the evidence for your grade lives (see docs/GRADING.md).
   `reproduce.sh` now has it as stage 7. I plan to add a 'danger' heatmap so the king doesn't get put into check as much from possible dangerous squares.
 - **AI help:** Claude Code added the two options to the learning loop, ran the fine-tune and the
   checks one job at a time, wrote the model cards and drafted the facts in this entry.
+
+### 2026-12-02: a "danger from the fog" plane, and longer training on late games
+*(Drafted by Claude Code from the run output; reviewed by Isaiah.)*
+- **Question / hypothesis:** In the 1,200 rating games of `turn_transformer_late`, all 78 king
+  captures came from a piece the agent could not see on its last turn, and 65 (83%) were rooks,
+  queens or bishops, 35 of them from 4 or more squares away. Following a long line from the king
+  into the fog is hard for a 3 x 3 CNN. If an input plane marks the visible squares that such a
+  line from the fog reaches, the agent should keep its king off them and lose less, especially late.
+- **Commit:** `4e76a40`: `agents/turn_transformer_danger` (plane 29 in `features.py`, `in_planes` 30;
+  `weights/` holds round 20 of `runs/rl_danger`), `baselines/fow_games/widen_inputs.py` (adds zero weights for new
+  input planes, so the widened agent first plays exactly like the old one: 12 of 12 test games
+  identical), comma-separated `--midgame-games` in `rl_loop.py`, and `encode_seq.py` packing any
+  number of planes.
+- **Setup:**
+  - Plane 29: 1 on every visible square from which a straight or diagonal line runs over visible,
+    empty squares into a square the agent cannot see, while the enemy may still have a hidden
+    piece that moves along that line (counted from the course memory). Computed from the agent's
+    own observation and memory only. 806,378 parameters (576 more), 4.41e7 FLOPs per move.
+  - Start: `turn_transformer_late`'s weights widened to 30 planes, and its loop's value network.
+  - Loop: as on 2026-11-17, but half the games replay a game of `runs/rl_tf` or `runs/rl_late` lost
+    after ply 50 (9,798 games), from 10-30 plies before the loss; seed 10; stop after 4 ratings
+    without a new best, at most 24 rounds.
+  - Compute: 24 rounds in about 8.4 hours on the RTX 3060 Ti PC (2-7 CPU workers for games, as
+    free memory allowed; under a minute of GPU training per round), plus 25 minutes of checks.
+    Not Sol.
+- **Result:**
+
+  | Round | 2 | 6 | 10 | 14 | 18 | 20 | 22 | 24 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | Rating, seed 9 (600 games) | 1567 | 1563 | 1572 | 1634 | 1602 | **1664** | 1607 | 1554 |
+  | Against `move_history_branch` (never trained against) | 78% | 78.5% | 83% | 82.5% | 79.5% | 81.5% | 79% | 75.5% |
+
+  Round 20 (`runs/rl_danger/best`) against `turn_transformer_late`:
+
+  | Test | Danger (round 20) | `turn_transformer_late` |
+  |---|---|---|
+  | Bots, seeds 6 and 7 (1,200 games) | 1589 [1552, 1632] | 1580 [1544, 1625] |
+  | Head to head (2,000 games) | **1360 / 2000 (68%, about +130 Elo)** | |
+  | Against `move_history_branch` (2,000 games each) | **78.6% (+226 Elo)** | 73.7% (+179 Elo) |
+  | Losses in the 1,200 bot games | 75 | 78 |
+  | Losses per 100 plies after ply 50 | 1.79 (30 losses) | 1.35 (29 losses) |
+
+  The 1664 on seed 9 was the best of 12 ratings; on fresh seeds it is a tie with the entry against
+  the bots, but clearly stronger against other agents.
+
+  Did the plane do its job? Replaying the 75 losses of round 20 with the plane computed as the
+  agent sees it:
+  - It did warn: it marked the square where the king was taken in 61 of 75 losses (56 of 63
+    rook, bishop and queen captures).
+  - But it marks the king's square on 60% of all turns in the opening and 36% later, while about
+    1 turn in 200 ends in a loss. In the losing positions it marked 83% of the visible squares.
+  - In 66 of 75 losses some legal move would have saved the king, but a king move to an unmarked
+    square would have done so in only 28. Mostly the agent needed to know which line the attacker
+    was on, which the plane does not say.
+  - Killers and distance did not change: rook, bishop or queen 84% (entry 83%), 40 from 4 or more
+    squares away (entry 35).
+- **What we learned:**
+  - Marking every square a hidden piece might reach does not help: it is on so often that it
+    carries little information.
+  - The losses are mostly long-range attacks out of the fog (84% by a rook, bishop or queen, 40 of
+    75 from 4 or more squares away). The late game is by far the riskiest stage: 3.6 losses per
+    100 turns after ply 50, against 0.6 in plies 21-50 and 0.15 in the opening. Its 30 losses come
+    from the 109 games (9%) that get there. In 50 of 75 losses the king had already been attacked
+    by a hidden piece for a turn, and it did not move.
+  - A guarded king works better. Late in the game, a king with no line into the fog was never
+    taken (92 turns); with 1-2 such lines the agent lost 1.9 times per 100 turns, and with 3 or
+    more 6.1. Turns right after a king move were 5 times deadlier than after other moves (9.7 against
+    1.9 per 100 turns after ply 50), and in late losses the agent was down 7.5 pawns of material
+    against up 4.9 in late wins.
+  - Fine-tuning longer on late-game positions helped: +130 Elo head to head against the entry and
+    +47 Elo against `move_history_branch`, which neither model trained against. Since the plane
+    barely changed where and how the king is taken, the gain most likely comes from the training,
+    not the plane.
+- **Decision:** I will test and decide on ways to improve the safety strategy (like rewarding the
+  king for being near its own pieces or away from lines into the fog), and I will definitely
+  fine-tune more on late games.
+- **AI help:** Claude Code wrote the danger plane, `widen_inputs.py` and the loss analyses, ran
+  the loop and the checks one job at a time, and drafted the facts in this entry.
