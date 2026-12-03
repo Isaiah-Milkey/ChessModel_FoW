@@ -68,7 +68,7 @@ against `turn_transformer`; see its model card).
   `--holdout`), rebuilds the buffer from the saved games and keeps the value network.
 - The loop runs under `baselines/guard.py`: it waits for any other guarded job to finish, pauses
   while free memory is below 3 GB, memory use is above 85% or the GPU is above 83 °C, and lowers
-  the number of game workers to what memory allows (about 0.7 GB each). Settings:
+  the number of game workers to what memory allows (about 0.95 GB each). Settings:
   `GUARD_MIN_FREE_GB`, `GUARD_MAX_RAM_PCT`, `GUARD_MAX_GPU_C`; `GUARD_OFF=1` turns it off.
 
 Each round plays 6,000 new games, with game seeds no other round or arena run uses:

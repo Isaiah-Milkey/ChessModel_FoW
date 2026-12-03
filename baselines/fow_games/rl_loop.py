@@ -60,15 +60,17 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "baselines", "imitation"))
 sys.path.insert(0, os.path.join(ROOT, "baselines", "sequence"))
 sys.path.insert(0, os.path.join(ROOT, "baselines"))
+sys.path.insert(0, os.path.join(ROOT, "baselines", "fow_games"))
 from generate_data import N_MOVES, load_encoding  # noqa: E402
 from encode_seq import pack, unpack  # noqa: E402
 from guard import Guard  # noqa: E402
 from fow.bots import make_bot  # noqa: E402
 from fow.game import Game  # noqa: E402
+from widen_inputs import widen  # noqa: E402
 
 BOTS = ["bot:greedy", "bot:guess-sf-4x500", "bot:guess-sf-16x1000"]
 SELF = len(BOTS)                      # opponent index of every saved version of our own model
-GB_PER_WORKER = 0.7                   # memory of one game-playing worker (torch, the network, a bot)
+GB_PER_WORKER = 0.95                  # memory of one game-playing worker (torch, the network, a bot): measured 0.92
 ARENA_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"   # device for the rating games
 GUARD = None                          # set in main(); pauses training while the PC is overloaded
 SCORE = {"1-0": {"white": 1, "black": -1}, "0-1": {"white": -1, "black": 1},
@@ -224,7 +226,7 @@ def load_openings(pattern, lo, min_left, lost_only=False):
     """Recorded games long enough to start from ply lo with min_left plies to go: (moves, agent colour,
     opponent). lost_only keeps the games the agent lost by having its king captured."""
     out = []
-    for path in sorted(glob.glob(pattern, recursive=True)):
+    for path in sorted(f for p in pattern.split(",") for f in glob.glob(p, recursive=True)):
         with gzip.open(path, "rt") as f:
             for line in f:
                 rec = json.loads(line)
@@ -450,7 +452,8 @@ def main():
     ap.add_argument("--value-init", default="", help="value weights to start from (value.safetensors of an earlier run)")
     ap.add_argument("--midgame-share", type=float, default=0.0,
                     help="share of games that start from a recorded game's position at ply --midgame-plies")
-    ap.add_argument("--midgame-games", default="", help="glob of recorded games (games_*.jsonl.gz) to take openings from")
+    ap.add_argument("--midgame-games", default="",
+                    help="glob(s), comma-separated, of recorded games (games_*.jsonl.gz) to take openings from")
     ap.add_argument("--midgame-plies", default="30,60", help="start ply range, lo,hi")
     ap.add_argument("--midgame-lost", action="store_true",
                     help="start only from games the agent lost, 10 to 30 plies before its king was taken (at ply lo "
@@ -508,8 +511,8 @@ def main():
 
     if os.path.exists(value_path):                        # resuming: the value as saved after the last round
         critic.load_state_dict(load_file(value_path))
-    elif args.value_init:                                 # start from an earlier run's value
-        critic.load_state_dict(load_file(args.value_init))
+    elif args.value_init:                                 # start from an earlier run's value (zero weight on
+        critic.load_state_dict(widen(load_file(args.value_init), critic.state_dict()))   # input planes it lacks)
         save_file({k: v.detach().cpu().contiguous() for k, v in critic.state_dict().items()}, value_path)
     elif args.value_games:                                # warm up the value on games already played
         t = time.time()

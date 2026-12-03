@@ -42,19 +42,22 @@ BINARY = [p for p in range(N_PLANES) if p != TURN_PLANE]
 
 
 def pack(x, ply):
-    """[29, 8, 8] uint8 -> 224 packed bytes (checks that the encoding is move_history's)."""
-    assert x.shape == (N_PLANES, 8, 8) and (x[TURN_PLANE] == min(ply, PLY_CAP)).all() and x[BINARY].max() <= 1
-    return np.packbits(x[BINARY].reshape(-1))
+    """[P, 8, 8] uint8 -> 8 * (P - 1) packed bytes (224 for 29 planes). Checks that the encoding is
+    move_history's or extends it with more 0/1 planes: plane 22 is min(ply, 100), all others are 0/1."""
+    binary = [p for p in range(x.shape[0]) if p != TURN_PLANE]
+    assert x.shape[0] >= N_PLANES and x.shape[1:] == (8, 8) and (x[TURN_PLANE] == min(ply, PLY_CAP)).all() \
+        and x[binary].max() <= 1
+    return np.packbits(x[binary].reshape(-1))
 
 
 def unpack(bits, ply):
-    """Inverse of pack for many rows: [N, 224], [N] -> [N, 29, 8, 8] uint8."""
-    n = len(bits)
-    b = np.unpackbits(bits, axis=1).reshape(n, N_PLANES - 1, 64)
-    x = np.empty((n, N_PLANES, 64), np.uint8)
-    x[:, BINARY] = b
+    """Inverse of pack for many rows: [N, 8 * (P - 1)], [N] -> [N, P, 8, 8] uint8 (P = 29: [N, 224])."""
+    n, planes = len(bits), bits.shape[1] // 8 + 1
+    b = np.unpackbits(bits, axis=1).reshape(n, planes - 1, 64)
+    x = np.empty((n, planes, 64), np.uint8)
+    x[:, [p for p in range(planes) if p != TURN_PLANE]] = b
     x[:, TURN_PLANE] = np.minimum(ply, PLY_CAP).astype(np.uint8)[:, None]
-    return x.reshape(n, N_PLANES, 8, 8)
+    return x.reshape(n, planes, 8, 8)
 
 
 def encode_file(args):
