@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Reproduce submission/ (agents/turn_transformer_late) end to end, from a fresh clone. See REPRODUCE.md.
+# Reproduce submission/ (agents/turn_transformer_shelter) end to end, from a fresh clone. See REPRODUCE.md.
 #
-#   bash reproduce.sh            # uses $STOCKFISH, $DEVICE (cpu or cuda, default: cuda if available)
+#   bash reproduce.sh            # uses $STOCKFISH, $DEVICE (cpu or cuda, default: cuda if available),
+#                                # $WORKERS (game workers, default 12)
 #   QUICK=1 bash reproduce.sh    # test run: every stage with tiny sizes (300 games, 1 epoch, 2 rounds),
-#                                # all output under quick/ (data, agents, runs, submission); about 30 min
+#                                # all output under quick/ (data, agents, runs, submission); about 45 min
+# On Sol: bash scripts/sol/setup_reproduce.sh once, then sbatch scripts/sol/reproduce.sbatch (see REPRODUCE.md).
 #
 # Stages (each skipped if its output already exists, so a job that hits a time limit can rerun it):
 #   1. 75,000 bot games labelled by Stockfish -> train agents/move_history
@@ -13,9 +15,13 @@
 #   5. 60,000 games of move_history_branch against the bots (value warm-up for the loop)
 #   6. learning loop from turn_transformer until the rating plateaus -> runs/rl_tf/best (= agents/turn_transformer_rl)
 #   7. learning loop from that model, half its games started shortly before losses from stage 6 -> runs/rl_late/best
-#   8. copy the best round's weights into submission/ and check it
+#   8. widen that model to 41 input planes (agents/turn_transformer_shelter's code), then a learning loop
+#      with an attack head and a shelter signal (training only) -> runs/rl_shelter/best
+#   9. learning loop from that model, 70% of its games started before middle- and late-game losses, a
+#      fixed 19 rounds; the 3 best-rated rounds are rated again on seeds 6 and 7 -> runs/rl_midlate/final
+#  10. copy the final round's weights into submission/ and check it
 # It retrains the committed agents in place (agents/move_history, agents/move_history_branch,
-# agents/turn_transformer). About 8 hours on a 16-thread PC with one RTX 3060 Ti.
+# agents/turn_transformer). About 19 hours on a 16-thread PC with one RTX 3060 Ti (see REPRODUCE.md).
 set -euo pipefail
 cd "$(dirname "$0")"
 DEVICE=${DEVICE:-$(python -c "import torch; print('cuda' if torch.cuda.is_available() else 'cpu')")}
@@ -27,6 +33,7 @@ if [ "${QUICK:-0}" = 1 ]; then
   D=quick/data A=quick/agents R=quick/runs S=quick/submission
   G1=300 G2=300 G5=300 EP=1 W=4
   LOOP="--games 300 --eval-games 10 --holdout-games 10"; R6=2 R7=2 MIDPLIES=10,60
+  R8=2 R9=2 MID8=10,120 MID9=10,120 GP=10
   for a in move_history move_history_branch turn_transformer; do   # code only: the weights are trained below
     mkdir -p "$A/$a" && cp agents/$a/*.py agents/$a/MODEL.md "$A/$a/"
   done
@@ -34,8 +41,9 @@ if [ "${QUICK:-0}" = 1 ]; then
   echo "QUICK test run: output in quick/ (delete it afterwards)"
 else
   D=data A=agents R=runs S=submission
-  G1=75000 G2=54000 G5=60000 EP=16 W=12
+  G1=75000 G2=54000 G5=60000 EP=16 W=${WORKERS:-12}
   LOOP=""; R6=40 R7=20 MIDPLIES=20,60
+  R8=24 R9=19 MID8=40,120 MID9=20,120 GP=200
 fi
 t0=$(date +%s)
 stamp() { echo "== $1 ($(( ($(date +%s) - t0) / 60 )) min so far)"; }
@@ -91,8 +99,28 @@ else
       --bot-weights 1,1,2 --value-init $R/rl_tf/value.safetensors --holdout $A/move_history_branch --device "$DEVICE" $LOOP
 fi
 
-stamp "8. assemble and check $S (its code is committed; only the weights are copied)"
-cp $R/rl_late/best/weights/model.safetensors $S/weights/model.safetensors
+stamp "8. 12 more input planes, an attack head and a shelter signal: learning loop from $R/rl_late/best"
+if [ ! -f $R/shelter_init/weights/model.safetensors ]; then      # the same weights, zero weight on planes 29-40
+  mkdir -p $R/shelter_init
+  cp agents/turn_transformer_shelter/{agent.py,features.py,history.py,model.py,config.json,MODEL.md} $R/shelter_init/
+  python baselines/fow_games/widen_inputs.py --src $R/rl_late/best --dst $R/shelter_init
+fi
+if [ -f $R/rl_shelter/config.json ]; then
+  python baselines/fow_games/rl_loop.py --out $R/rl_shelter --resume --rounds $R8 --patience 4 --workers $W       --holdout $A/move_history_branch
+else
+  python baselines/fow_games/rl_loop.py --init $R/shelter_init --out $R/rl_shelter --rounds $R8 --patience 4 --workers $W       --seed 11 --midgame-share 0.5 --midgame-lost --midgame-plies $MID8       --midgame-games "$R/rl_tf/games/games_*.jsonl.gz,$R/rl_late/games/games_*.jsonl.gz" --bot-weights 1,1,2       --value-init $R/rl_late/value.safetensors --holdout $A/move_history_branch       --aux-weight 0.2 --shelter-lines 0.1 --shelter-attack 0.5 --shelter-from 20 --device "$DEVICE" $LOOP
+fi
+
+stamp "9. learning loop from $R/rl_shelter/best, 70% of its games started before middle- and late-game losses"
+if [ -f $R/rl_midlate/config.json ]; then
+  python baselines/fow_games/rl_loop.py --out $R/rl_midlate --resume --rounds $R9 --patience 0 --workers $W       --holdout $A/move_history_branch
+else
+  python baselines/fow_games/rl_loop.py --init $R/rl_shelter/best --out $R/rl_midlate --rounds $R9 --patience 0 --workers $W       --seed 12 --midgame-share 0.7 --midgame-lost --midgame-plies $MID9       --midgame-games "$R/rl_tf/games/games_*.jsonl.gz,$R/rl_late/games/games_*.jsonl.gz,$R/rl_shelter/games/games_*.jsonl.gz"       --bot-weights 1,1,2 --value-init $R/rl_shelter/value.safetensors --head-init $R/rl_shelter/attack_head.safetensors       --holdout $A/move_history_branch --aux-weight 0.2 --shelter-lines 0.1 --shelter-attack 0.5 --shelter-from 20       --device "$DEVICE" $LOOP
+fi
+[ -d $R/rl_midlate/final ] || python baselines/fow_games/pick_round.py --run $R/rl_midlate --top 3 --seeds 6,7     --games $GP --workers $(( W < 6 ? W : 6 )) --device "$DEVICE"
+
+stamp "10. assemble and check $S (its code is committed; only the weights are copied)"
+cp $R/rl_midlate/final/weights/model.safetensors $S/weights/model.safetensors
 python -m fow.params $S
 python -m fow.validate $S --device cpu
 sha256sum $S/weights/*.safetensors
