@@ -625,3 +625,98 @@ This is where the evidence for your grade lives (see docs/GRADING.md).
   fine-tune more on late games.
 - **AI help:** Claude Code wrote the danger plane, `widen_inputs.py` and the loss analyses, ran
   the loop and the checks one job at a time, and drafted the facts in this entry.
+
+### 2026-12-03: what the network knows about hidden attackers, a shelter signal, and the final entry
+*(Drafted by Claude Code from the run output; reviewed by Isaiah.)*
+- **Question / hypothesis:** The danger plane (2026-12-02) did not help, but the losses are still
+  almost all hidden rooks, queens and bishops taking the king. Two questions: (1) does the network
+  already know where such attackers are, and what would help it know more? (2) If the late game is
+  partly unknowable, can a training signal that rewards keeping the king covered (few open lines
+  from the king into the fog) cut losses? I dropped the danger plane, which I believe is a waste.
+- **Commit:** `f026677` (code and model) and `fff236b` (`reproduce.sh` stages 8-10, Sol job scripts): `agents/turn_transformer_shelter` (12 fact planes,
+  `in_planes` 41; `weights/` = round 14 of `runs/rl_midlate`), `submission/` (a copy of it),
+  `baselines/fow_games/{shelter.py, attack_labels.py, attack_probe.py, shelter_offline.py, pick_round.py}`,
+  `rl_loop.py` (`--aux-weight`, `--shelter-*`, `--head-init`, `--hours`); `reproduce.sh` stages 8-10 and
+  `scripts/sol/{setup_reproduce.sh, reproduce.sbatch}` (`QUICK=1` test run passed locally: all 10 stages, 29 min).
+- **Setup:**
+  - Probes (`attack_labels.py`, `attack_probe.py`): from the real board, labels for every agent
+    turn of 40,014 games of `runs/rl_danger` (943,293 turns; tested on 6,000 later games): which
+    hidden squares attack the king, what is hidden on each square. A small head on the frozen or
+    fine-tuned network predicts them; scored by AUC and precision (AP) at "the king is attacked by
+    a hidden piece", and late in the game (after ply 50) separately. 6 epochs each, minutes on the GPU.
+  - Offline test of the shelter signal (`shelter_offline.py`): PPO on already played games, with
+    and without it, then 1,000 games head to head.
+  - Stage 1, `runs/rl_shelter`: `turn_transformer_late` widened to 41 planes (planes 29-40: how long
+    squares and remembered pieces have gone unseen, and which enemy pieces are unaccounted for,
+    all from its own memory), then the learning loop with half the games started 10-30 plies
+    before a loss after ply 50, an attack head (`--aux-weight 0.2`) and the shelter signal
+    (`--shelter-lines 0.1 --shelter-attack 0.5` from ply 20), both used only in training. Seed 11;
+    stop after 4 ratings without a new best. 12 rounds, about 4 hours.
+  - Stage 2, `runs/rl_midlate`: from stage 1's best round, 70% of the games started before a loss
+    after ply 30 (middle and late game, 31,984 lost games), same extras, seed 12, no early stop:
+    19 rounds in a 7-hour budget (about 6.3 hours). The 3 best-rated rounds were then rated again on
+    seeds 6 and 7 (`pick_round.py`), and seed 21 was used only after the choice, as a check.
+  - Compute: all on the RTX 3060 Ti PC, 2-5 CPU workers for games as free memory allowed, under a
+    minute of GPU training per round. Not Sol.
+- **Result:**
+
+  What the network knows (late-game numbers in the last column):
+
+  | Probe | AUC | Precision (AP) | AUC after ply 50 |
+  |---|---:|---:|---:|
+  | Random network (floor) | 0.75 | 0.04 | |
+  | Open lines from the king into the fog (no network) | 0.78 | 0.04 | |
+  | `turn_transformer_late`, frozen | 0.924 | 0.410 | 0.758 |
+  | the same, fine-tuned to predict attacks | 0.933 | 0.494 | 0.767 |
+  | frozen, the 12 facts also given to the probe | | | 0.783 |
+  | fine-tuned, plus the 12 fact planes as inputs | | **0.513** | **0.804** |
+
+  The danger model's network probed the same as `turn_transformer_late`'s. When the probe was at
+  least 50% sure the king was attacked, the agent moved out of the attack 74% of the time; below
+  20%, only 31%. The offline shelter test changed almost nothing (the top move differed on 0.7-1.6%
+  of positions; 500.5 and 501 / 1000 head to head): the clip and KL keep offline PPO at the start.
+
+  The learning loops (ratings on seed 9, 600 games each):
+
+  | Round | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | Stage 1 | 1607 | **1613** | 1597 | 1586 | 1572 | 1591 | | | |
+  | Stage 2 | 1624 | 1602 | 1631 | 1597 | 1581 | 1613 | 1637 | 1643 | 1657 |
+
+  On seeds 6 and 7, stage 2's rounds 18, 16 and 14 rated 1616, 1608 and **1634**, so round 14 was kept
+  (the best seed-9 rating was partly luck).
+
+  | Test | Final (stage 2, round 14) | Stage 1 (round 4) | `turn_transformer_late` (entries 1-3) |
+  |---|---|---|---|
+  | Bots, seeds 6, 7 and 21 | **1641 [1609, 1683]** (1,800 games) | 1622 [1590, 1659] (1,800) | 1580 [1544, 1625] (1,200, seeds 6 and 7) |
+  | Bots, seed 21 only (never used to choose) | **1657 [1587, 1742]** | 1602 [1544, 1667] | |
+  | Head to head with the final (2,000 games) | | 41.8% (final +57 Elo) | 32.0% (final **+131 Elo**) |
+  | Against `move_history_branch` (2,000 games, never trained against) | **84.0%** | 81.2% | 73.7% |
+  | King captured in 1,200 bot games | 59 | 59 | 78 |
+  | Losses per 100 plies: plies 1-20 / 21-50 / 51+ | 0.07 / 0.26 / 1.40 | 0.06 / 0.23 / 1.43 | 0.05 / 0.34 / 1.35 |
+  | Open lines into the fog after its move, plies 21-50 / 51+ | 0.48 / **2.10** | 0.55 / 2.78 | 0.66 / 3.23 |
+
+  Head to head, `turn_transformer_danger` scored 60.8% against stage 1 but only 52.6% against the
+  final model.
+- **What we learned:**
+  - The network already locates hidden attackers well over a whole game (AUC 0.92), much less
+    late in the game (0.76). Facts it can know from its own memory, and training it to locate
+    attackers, both help most where it was weakest, late (0.76 to 0.80); this is why the final model
+    has the 12 fact planes and trains the attack head.
+  - A shelter signal cannot be tested offline: it only matters when the model plays new games.
+  - In the loop, the model keeps its king much better covered: after ply 50 it leaves 2.10 open
+    lines into the fog after its move, against 3.23 for `turn_transformer_late`, and it loses a quarter
+    fewer games (59 against 78), almost all of the difference in the middle game.
+  - The late game is still the hardest stage: per ply it loses there as often as every earlier model,
+    and in 10 of 22 late losses it had already played the most covered move. By then the position is
+    often lost (earlier models were down about 7.5 pawns in late losses).
+  - Training longer through a plateau paid off, modestly: stage 2's ratings dipped for 10 rounds and
+    then rose. Against the bots the final model is only about 20 above stage 1 (within the noise), but
+    it wins 58% head to head. Picking the round on one 600-game rating flatters the winner (1657
+    became 1616 on fresh seeds); rating the top rounds again picked a round that held up on a seed
+    never used (1657).
+  - The gains held against an agent it never trained against (84%), so it did not just learn the bots.
+- **Decision:** Make this model (`agents/turn_transformer_shelter`, round 14 of stage 2) the final
+  submission as `entry-4`, with `reproduce.sh` extended by stages 8-10 to rebuild it.
+- **AI help:** Claude Code wrote the labels, probes, attack head, shelter signal, `pick_round.py`
+  and the analyses, ran the loops and the checks one job at a time, and drafted the facts in this entry.
