@@ -5,7 +5,7 @@
 #                                # $WORKERS (game workers, default 12)
 #   QUICK=1 bash reproduce.sh    # test run: every stage with tiny sizes (300 games, 1 epoch, 2 rounds),
 #                                # all output under quick/ (data, agents, runs, submission); about 45 min
-# On Sol: bash scripts/sol/setup_reproduce.sh once, then sbatch scripts/sol/reproduce.sbatch (see REPRODUCE.md).
+# On Sol: see "Running it on Sol" in REPRODUCE.md.
 #
 # Stages (each skipped if its output already exists, so a job that hits a time limit can rerun it):
 #   1. 75,000 bot games labelled by Stockfish -> train agents/move_history

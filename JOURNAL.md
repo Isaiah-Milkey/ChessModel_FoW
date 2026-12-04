@@ -637,7 +637,7 @@ This is where the evidence for your grade lives (see docs/GRADING.md).
   `in_planes` 41; `weights/` = round 14 of `runs/rl_midlate`), `submission/` (a copy of it),
   `baselines/fow_games/{shelter.py, attack_labels.py, attack_probe.py, shelter_offline.py, pick_round.py}`,
   `rl_loop.py` (`--aux-weight`, `--shelter-*`, `--head-init`, `--hours`); `reproduce.sh` stages 8-10 and
-  `scripts/sol/{setup_reproduce.sh, reproduce.sbatch}` (`QUICK=1` test run passed locally: all 10 stages, 29 min).
+  the Sol command in `REPRODUCE.md` (`QUICK=1` test run passed: all 10 stages, 29 min on the PC, 8 min on Sol).
 - **Setup:**
   - Probes (`attack_labels.py`, `attack_probe.py`): from the real board, labels for every agent
     turn of 40,014 games of `runs/rl_danger` (943,293 turns; tested on 6,000 later games): which

@@ -16,35 +16,45 @@
 - **Test run first:** `QUICK=1 bash reproduce.sh` runs every stage with tiny sizes (300 games,
   1 epoch, 2 learning rounds) into `quick/`, without touching `data/`, `agents/`, `runs/` or
   `submission/`. It checks that the pipeline runs on a machine, not the result; delete `quick/` after.
-- **On Sol:** see "Running it on Sol" below: one setup command, then one job.
+- **On Sol:** see "Running it on Sol" below.
 
 ## Running it on Sol
 
-From a fresh clone of the entry's commit, on a login node, in the repository root:
+Tested on Sol on 2026-12-03: the `QUICK=1` test run went through every stage in 8 minutes and
+ended with `VALID`. From the root of a fresh clone, on a login node, with the environment and
+Stockfish of section 1:
 
 ```bash
-bash scripts/sol/setup_reproduce.sh                        # once: environment fow-repro + Stockfish 19
-QUICK=1 sbatch -t 03:00:00 scripts/sol/reproduce.sbatch    # optional test run, output in quick/
-sbatch scripts/sol/reproduce.sbatch                        # the full pipeline -> submission/
+ENVDIR=$HOME/.conda/envs/fow                      # the conda environment of section 1
+export STOCKFISH=<the path get_stockfish.sh printed>
+mkdir -p runs
+# test run, output in quick/ (delete it afterwards)
+QUICK=1 GUARD_OFF=1 sbatch -q class -G 1 -c 32 --mem=96G -t 01:00:00 -o runs/quick-%j.out \
+    --wrap "export PATH=$ENVDIR/bin:\$PATH PYTHONPATH=$PWD; bash reproduce.sh"
+# the full pipeline -> submission/
+GUARD_OFF=1 WORKERS=28 sbatch -q class -G 1 -c 32 --mem=96G -t 16:00:00 -o runs/full-%j.out \
+    --wrap "export PATH=$ENVDIR/bin:\$PATH PYTHONPATH=$PWD; bash reproduce.sh"
 ```
 
-- `setup_reproduce.sh` creates the conda environment `fow-repro` with the exact versions in
-  section 1 and runs `scripts/get_stockfish.sh`, which builds Stockfish 19 from source because the
-  official binary needs a newer glibc than Sol has.
-- `reproduce.sbatch` asks for 1 GPU, 32 cores, 96 GB and 16 hours (the longest a 1-GPU job can run
-  under the class account's 960 GPU-minutes), with `-q class -p general`; add `-A <class account>`
-  if you have more than one account. It runs `reproduce.sh` with 28 game workers (`WORKERS=…` to
-  change) and `GUARD_OFF=1` (the guard in `baselines/guard.py` protects a shared PC; in a job, Slurm
-  already limits memory).
-- **If the job reaches its time limit before `== done`**, submit it again: finished stages are
-  skipped and the learning loops resume from their last finished round.
-- The log is `runs/fow-reproduce-<job id>.out`; each stage line shows the minutes so far.
+- **`PATH` and `PYTHONPATH`, not `source activate`:** with Sol's `mamba/latest` (2.9),
+  `source activate` can leave the module's own Python first on `PATH` (`No module named 'torch'`).
+  The referee starts each agent from the folder of the `fow` package it imported, so `PYTHONPATH`
+  makes that this clone (otherwise, with `fow` installed from another clone:
+  `FileNotFoundError: …/quick/agents/move_history/agent.py`).
+- **`GUARD_OFF=1`:** `baselines/guard.py` protects a shared PC; in a job, Slurm limits the memory.
+  **`WORKERS=28`:** game workers for the 32 cores (default 12).
+- **Time limit:** 16 hours is the longest a 1-GPU job can run under the class account's 960
+  GPU-minutes (the class account places jobs in partition `public`). If the job ends before
+  `== done`, submit the same line again: finished stages are skipped and the learning loops resume
+  from their last finished round.
 
 ## 1. Environment
 
 - Python 3.11 or newer, then `pip install -e ".[baseline]"` and `pip install psutil`
   (psutil lets the learning loop pause when memory is low; without it the loop still runs).
-  On Sol, `bash scripts/sol/setup_reproduce.sh` does this with the exact versions below.
+  On Sol: `module load mamba/latest`, `mamba create -y -n fow python=3.12 pip`, then install with
+  that environment's own Python: `~/.conda/envs/fow/bin/python -m pip install -e ".[baseline]" psutil`
+  (a bare `pip` can belong to another Python there).
 - Versions used for this entry: Python 3.12.10, torch 2.6.0 (CUDA 12.4), numpy 2.2.6,
   safetensors 0.8.0, python-chess 1.11.2, psutil 6.1.1. Windows 10, but the scripts are plain
   Python and bash.
@@ -119,5 +129,6 @@ About 16 hours of game play and labelling on 2-12 CPU workers, and about 3 GPU-h
 - **Picking the final round:** stage 9 rates its 3 best rounds again on seeds 6 and 7 instead of
   trusting one 600-game rating: in the original run the best-rated round (18, 1657 on seed 9) rated
   1616 on the fresh seeds, and round 14 (1637 on seed 9) rated 1634.
-- **Not yet verified:** the whole pipeline has not been rerun from a fresh clone, so the size of the
-  run-to-run difference is not measured.
+- **Verified so far:** the `QUICK=1` test run of every stage passed from a fresh clone on Sol
+  (8 minutes) and on the original PC (29 minutes). The full pipeline has not yet been rerun from a
+  fresh clone, so the size of the run-to-run difference is not measured.
