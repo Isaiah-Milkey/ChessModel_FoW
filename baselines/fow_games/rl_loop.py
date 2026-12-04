@@ -67,6 +67,8 @@ from guard import Guard  # noqa: E402
 from fow.bots import make_bot  # noqa: E402
 from fow.game import Game  # noqa: E402
 from widen_inputs import widen  # noqa: E402
+from shelter import (LABEL_KEYS, AttackHead, attack_loss, potential, round_stats, shaping_adv,  # noqa: E402
+                     stack_labels, turn_labels)
 
 BOTS = ["bot:greedy", "bot:guess-sf-4x500", "bot:guess-sf-16x1000"]
 SELF = len(BOTS)                      # opponent index of every saved version of our own model
@@ -158,6 +160,7 @@ def play_worker(job):
                 force = prefix[len(moves)] if len(moves) < len(prefix) else None   # mid-game start
                 if obs["color"] == me:
                     mv, row = me_net.act(obs, force)
+                    row.update(turn_labels(game.board, obs, me, mv))   # training-only labels (shelter.py)
                     rows.append(row)
                     logps.append(round(row["logp_b"], 6))
                 else:
@@ -180,7 +183,8 @@ def play_worker(job):
                 move=np.array([r["move"] for r in rows], np.int64), legal=np.stack([r["legal"] for r in rows]),
                 logp_b=np.array([r["logp_b"] for r in rows], np.float32),
                 learn=np.array([r["learn"] for r in rows], np.uint8), g_off=np.array(g_off, np.int64),
-                g_res=np.array(g_res, np.float32), g_opp=np.array(g_opp, np.int64), g_id=np.array(g_id, np.int64))
+                g_res=np.array(g_res, np.float32), g_opp=np.array(g_opp, np.int64), g_id=np.array(g_id, np.int64),
+                **stack_labels(rows))
 
 
 def encode_record_file(job):
@@ -189,7 +193,7 @@ def encode_record_file(job):
     path, agent_dir, full = job
     make_memory, enc, legal_idx, move_idx = load_encoding(agent_dir)
     bits, ply, move, legal, logp_b, g_off, g_res, g_opp, g_id = [], [], [], [], [], [0], [], [], []
-    learn = []
+    learn, labels = [], []
     with gzip.open(path, "rt") as f:
         for line in f:
             rec = json.loads(line)
@@ -202,6 +206,7 @@ def encode_record_file(job):
                     bits.append(pack(enc(obs, mem), obs["ply"]))
                     ply.append(obs["ply"])
                     learn.append(obs["ply"] >= start)
+                    labels.append(turn_labels(game.board, obs, me, mv))
                     if full:
                         mask = np.zeros(N_MOVES, np.uint8)
                         mask[list(legal_idx(obs))] = 1
@@ -215,7 +220,8 @@ def encode_record_file(job):
             g_opp.append(BOTS.index(rec["opponent"]) if rec["opponent"] in BOTS else SELF)
             g_id.append(rec["id"])
     out = dict(bits=np.stack(bits), ply=np.array(ply, np.int16), g_off=np.array(g_off, np.int64),
-               g_res=np.array(g_res, np.float32), g_opp=np.array(g_opp, np.int64), g_id=np.array(g_id, np.int64))
+               g_res=np.array(g_res, np.float32), g_opp=np.array(g_opp, np.int64), g_id=np.array(g_id, np.int64),
+               **stack_labels(labels))
     if full:
         out.update(move=np.array(move, np.int64), legal=np.stack(legal), logp_b=np.array(logp_b, np.float32),
                    learn=np.array(learn, np.uint8))
@@ -459,6 +465,16 @@ def main():
                     help="start only from games the agent lost, 10 to 30 plies before its king was taken (at ply lo "
                          "or later), playing the losing side against the bot it lost to")
     ap.add_argument("--bot-weights", default="1,1,1", help="relative share of games against each of the three bots")
+    ap.add_argument("--aux-weight", type=float, default=0.0,
+                    help="weight of the attack head's loss (shelter.py); 0 = no attack head")
+    ap.add_argument("--aux-lr", type=float, default=1e-3, help="learning rate of the attack head")
+    ap.add_argument("--head-init", default="", help="attack_head.safetensors of an earlier run to start the head from")
+    ap.add_argument("--hours", type=float, default=0.0,
+                    help="time budget: do not start a round (and its rating) that would end after this many hours "
+                         "from the start of this process, judged by the last round's length (0: no budget)")
+    ap.add_argument("--shelter-lines", type=float, default=0.0, help="shelter signal per open line from the king into the fog")
+    ap.add_argument("--shelter-attack", type=float, default=0.0, help="shelter signal per enemy piece attacking the king")
+    ap.add_argument("--shelter-from", type=int, default=20, help="ply from which the shelter signal counts")
     ap.add_argument("--resume", action="store_true",
                     help="continue the run in --out from its last finished round (its saved settings are used, "
                          "except --rounds, --workers, --patience and --holdout)")
@@ -500,8 +516,19 @@ def main():
     v_opt = torch.optim.AdamW(critic.parameters(), lr=args.value_lr, weight_decay=1e-4)
     p_opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.0)
     league = [os.path.abspath(args.init)]
-    keys = ("bits", "ply", "move", "legal", "logp_b", "logp_r", "learn", "g_res", "g_opp", "g_id", "g_off")
+    keys = ("bits", "ply", "move", "legal", "logp_b", "logp_r", "learn", "g_res", "g_opp", "g_id", "g_off") + LABEL_KEYS
     value_path = os.path.join(args.out, "value.safetensors")
+    head = h_opt = None
+    head_path, head_fresh = os.path.join(args.out, "attack_head.safetensors"), False
+    if args.aux_weight > 0:                               # training only: never part of the agent
+        head = AttackHead(net.film.out_features // 2, net.film.in_features).to(dev)
+        if os.path.exists(head_path):
+            head.load_state_dict(load_file(head_path))
+        elif args.head_init:
+            head.load_state_dict(load_file(args.head_init))
+        else:
+            head_fresh = True
+        h_opt = torch.optim.AdamW(head.parameters(), lr=args.aux_lr, weight_decay=1e-4)
     openings, mid_lo, mid_hi = [], *map(int, args.midgame_plies.split(","))
     if args.midgame_share > 0:
         openings = load_openings(args.midgame_games, mid_lo, 10, args.midgame_lost)
@@ -552,7 +579,11 @@ def main():
             print(f"buffer: rebuilt round {k} ({len(old['g_res']):,} games)", flush=True)
             del gen
 
+    t_run, last_round_s = time.time(), 0.0
     for r in range(len(done) + 1, args.rounds + 1):
+        if args.hours and last_round_s and time.time() - t_run + last_round_s > args.hours * 3600:
+            print(f"time budget: {args.hours} h would be passed by round {r}; stopping", flush=True)
+            break
         t0 = time.time()
         GUARD.wait_ok()
         n_workers = GUARD.workers(args.workers, GB_PER_WORKER)
@@ -580,7 +611,7 @@ def main():
         jobs = [(w, games[w::n_workers], cfg) for w in range(n_workers)]
         with mp.get_context("spawn").Pool(n_workers) as pool:
             parts = pool.map(play_worker, jobs)
-        new = join(parts, ("bits", "ply", "move", "legal", "logp_b", "learn", "g_res", "g_opp", "g_id"))
+        new = join(parts, ("bits", "ply", "move", "legal", "logp_b", "learn", "g_res", "g_opp", "g_id") + LABEL_KEYS)
         t_play = time.time() - t0
 
         net.eval()
@@ -611,6 +642,16 @@ def main():
             if m.any():
                 score[(BOTS + ["self"])[o]] = round(float((new["g_res"][m] + 1).mean() / 2), 3)
         draws = float(np.mean(new["g_res"] == 0))
+        behaviour = round_stats(new)
+        if head is not None:                              # the attack head on games it has not seen
+            head.eval()
+            with torch.no_grad():
+                tot = n = 0
+                for i in range(0, len(ch_new), 256):
+                    x, lens, rows = gather(new, ch_new, np.arange(i, min(i + 256, len(ch_new))), dev)
+                    h, c = features(net, x, lens)
+                    tot, n = tot + attack_loss(head(h, c), new, rows, dev).item() * len(rows), n + len(rows)
+            behaviour["attack_loss_new_games"] = round(tot / n, 4)
 
         buffer = (buffer + [new])[-args.keep:]
         buf = join(buffer, keys)
@@ -621,15 +662,34 @@ def main():
         v_mse = train_critic(critic, v_opt, buf, ch, w_row, dev, args.value_epochs, rng)
         v = predict_values(critic, buf, ch, opp, dev)
         adv = gae(buf, v, args.lam)
+        if args.shelter_lines or args.shelter_attack:
+            adv = adv + shaping_adv(buf, potential(buf, args.shelter_from, args.shelter_lines, args.shelter_attack),
+                                    args.lam)
+        if head_fresh:                                    # a new attack head first learns on frozen features
+            head.train()
+            for i, sel in enumerate(batches(len(ch), args.batch, rng)):
+                x, lens, rows = gather(buf, ch, sel, dev)
+                with torch.no_grad():
+                    h, c = features(net, x, lens)
+                loss = attack_loss(head(h, c), buf, rows, dev)
+                h_opt.zero_grad()
+                loss.backward()
+                h_opt.step()
+            head_fresh = False
+            print(f"attack head warmed up on frozen features: loss {loss.item():.4f}", flush=True)
 
         net.eval()                                        # dropout off, batch-norm statistics frozen
-        stats = {"pol": 0.0, "kl": 0.0, "clipped": 0.0, "w": 0.0}
+        stats = {"pol": 0.0, "kl": 0.0, "clipped": 0.0, "w": 0.0, "aux": 0.0, "n": 0}
+        if head is not None:
+            head.train()
         for _ in range(args.epochs):
             for i, sel in enumerate(batches(len(ch), args.batch, rng)):
                 if i % 50 == 0:
                     GUARD.wait_ok()
                 x, lens, rows = gather(buf, ch, sel, dev)
-                lp, mb = masked_logp(net, buf, x, lens, rows, dev)
+                h, c = features(net, x, lens)
+                mb = torch.from_numpy(np.unpackbits(buf["legal"][rows], axis=1)).bool().to(dev)
+                lp = F.log_softmax(net.policy(h, c).masked_fill(~mb, -1e9), 1)     # = masked_logp
                 with torch.no_grad():
                     lp0, _ = masked_logp(anchor, buf, x, lens, rows, dev)
                 ar = torch.arange(len(rows), device=dev)
@@ -642,9 +702,17 @@ def main():
                 pol = -torch.min(rho * A, rho.clamp(1 - args.clip, 1 + args.clip) * A)
                 kl = torch.where(mb, lp0.exp() * (lp0 - lp), 0.0).sum(1)
                 loss = (w * (pol + args.kl * kl)).sum() / w.sum()
+                if head is not None:                      # trains the shared CNN and transformer too
+                    aux = attack_loss(head(h, c), buf, rows, dev)
+                    loss = loss + args.aux_weight * aux
+                    h_opt.zero_grad()
+                    stats["aux"] += aux.item()
+                    stats["n"] += 1
                 p_opt.zero_grad()
                 loss.backward()
                 p_opt.step()
+                if head is not None:
+                    h_opt.step()
                 ws = w.sum().item()
                 stats["pol"] += (w * pol).sum().item()
                 stats["kl"] += (w * kl).sum().item()
@@ -661,7 +729,10 @@ def main():
                  "mean_abs_adv": round(float(np.abs(adv).mean()), 4),
                  "policy_loss": round(stats["pol"] / stats["w"], 5), "kl_to_start": round(stats["kl"] / stats["w"], 4),
                  "clipped": round(stats["clipped"] / stats["w"], 3),
-                 "minutes_play": round(t_play / 60, 1), "minutes_total": round((time.time() - t0) / 60, 1)}
+                 "minutes_play": round(t_play / 60, 1), "minutes_total": round((time.time() - t0) / 60, 1),
+                 "behaviour": behaviour}
+        if head is not None:
+            entry["attack_loss_train"] = round(stats["aux"] / max(stats["n"], 1), 4)
         if r % args.eval_every == 0 or r == args.rounds:
             GUARD.wait_ok()
             elo, lo, hi, sc = arena_rating(os.path.relpath(rdir, ROOT), args.eval_games, args.eval_seed,
@@ -677,9 +748,12 @@ def main():
                 shutil.rmtree(os.path.join(args.out, "best"), ignore_errors=True)
                 shutil.copytree(rdir, os.path.join(args.out, "best"))
         save_file({k: v.detach().cpu().contiguous() for k, v in critic.state_dict().items()}, value_path)
+        if head is not None:
+            save_file({k: v.detach().cpu().contiguous() for k, v in head.state_dict().items()}, head_path)
         log.write(json.dumps(entry) + "\n")              # written last: a round counts as finished only now
         log.flush()
         print(json.dumps(entry), flush=True)
+        last_round_s = max(last_round_s * 0.5, time.time() - t0)   # a rated round is the longer kind
         if args.patience and since_best >= args.patience:
             print(f"plateau: {since_best} ratings in a row without a new best; stopping", flush=True)
             break

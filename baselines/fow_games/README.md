@@ -124,6 +124,27 @@ python baselines/fow_games/rl_loop.py --init agents/turn_transformer_rl --out ru
 
 This produced `agents/turn_transformer_late` (round 4: 1580 against the bots on seeds 6 and 7,
 60.75% head to head against `turn_transformer_rl`, 78 losses in 1,200 bot games against 108).
+`--midgame-games` takes several globs separated by commas.
+
+### More input planes, an attack head and a shelter signal
+
+- `widen_inputs.py --src <trained agent> --dst <new agent>`: copies the weights into an agent whose
+  `config.json` has more input planes, with zero weight on the new ones, so it first plays exactly
+  like the old agent. `--value-init` widens a value network the same way.
+- `--aux-weight 0.2` (`shelter.py`): an attack head on the policy's features predicts, from the real
+  board, which hidden squares attack the king and what is hidden where; its loss also trains the
+  shared network. Training only; saved as `attack_head.safetensors`, not part of the agent.
+  `--head-init` starts it from an earlier run's head.
+- `--shelter-lines 0.1 --shelter-attack 0.5 --shelter-from 20` (`shelter.py`): from ply 20, the
+  change in the king's open lines into the fog and in its real attackers counts at once in the
+  advantage (potential-based, so it adds up to a constant over a game).
+- `log.jsonl` then also records, per round, how often the king is attacked by a hidden piece, how
+  often it escapes, its open lines and late-game losses (`behaviour`), and the attack head's loss.
+- `--hours`: a time budget; no round starts that would end after it.
+- `pick_round.py --run <run> --top 3 --seeds 6,7`: rates the run's 3 best-rated rounds again on
+  other seeds (1,200 games each) and copies the best to `<run>/final`.
+
+This produced `agents/turn_transformer_shelter`, the final entry (stages 8-9 of `reproduce.sh`).
 
 Output: `log.jsonl` (one line per round: scores while sampling, draws, value error on new games,
 KL to the start, share of clipped ratios, rating), `games/` (every game in `play_games.py`'s
