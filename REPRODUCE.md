@@ -11,7 +11,8 @@
   Fog-of-War games (PPO with a value network) against the reference bots and its earlier versions,
   more and more of them started shortly before positions where an earlier version lost, last with
   12 extra input planes of facts from its memory and two training-only signals for keeping its king safe.
-- **One command:** `bash reproduce.sh` (about 19 hours on a 16-thread PC with one GPU). Each stage
+- **One command:** `bash reproduce.sh` (about 19 hours on a 16-thread PC with one GPU, about 6 hours
+  on Sol with 32 cores and one GPU). Each stage
   is skipped if its output exists, so the script can simply be rerun after a job time limit.
 - **Test run first:** `QUICK=1 bash reproduce.sh` runs every stage with tiny sizes (300 games,
   1 epoch, 2 learning rounds) into `quick/`, without touching `data/`, `agents/`, `runs/` or
@@ -129,6 +130,10 @@ About 16 hours of game play and labelling on 2-12 CPU workers, and about 3 GPU-h
 - **Picking the final round:** stage 9 rates its 3 best rounds again on seeds 6 and 7 instead of
   trusting one 600-game rating: in the original run the best-rated round (18, 1657 on seed 9) rated
   1616 on the fresh seeds, and round 14 (1637 on seed 9) rated 1634.
-- **Verified so far:** the `QUICK=1` test run of every stage passed from a fresh clone on Sol
-  (8 minutes) and on the original PC (29 minutes). The full pipeline has not yet been rerun from a
-  fresh clone, so the size of the run-to-run difference is not measured.
+- **Verified on Sol (2026-12-04):** the full pipeline from a fresh clone, with the command in
+  "Running it on Sol", took 347 minutes and ended with `VALID`; it picked round 14 (1668 on seeds
+  6 and 7). Its submission (SHA-256 `202667da…`) scored 57% against this entry over 200 games
+  (+49 Elo [7, 93]; `python -m fow.arena submission agents/turn_transformer_shelter --games 200
+  --device cpu --seed 21`) and rated 1637 [1576, 1707] against the three bots on seed 21 (this
+  entry: 1641). The `QUICK=1` test run also passed on Sol (8 minutes) and on the original PC
+  (29 minutes).
